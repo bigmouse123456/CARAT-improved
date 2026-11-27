@@ -1,0 +1,91 @@
+{
+  "physical_gpu": 1,
+  "physical_gpu_uuid": "GPU-e839c9b6-dae9-1289-2c7a-48b67a3dc29d",
+  "seed_gpu_map": {
+    "1": {
+      "card": 1,
+      "uuid": "GPU-e839c9b6-dae9-1289-2c7a-48b67a3dc29d"
+    },
+    "2": {
+      "card": 2,
+      "uuid": "GPU-121c6939-1f0e-3736-b254-b60d417101b3"
+    },
+    "3": {
+      "card": 3,
+      "uuid": "GPU-7575f2d8-f6cf-3935-2282-67996a1f3ae3"
+    }
+  },
+  "dataset": "CMU-MOSEI aligned",
+  "seed": 1,
+  "epochs": 18,
+  "warmup_epochs": 2,
+  "batch_size": 64,
+  "warmup_alpha_lr": 0.00015,
+  "joint_alpha_lr": 0.00015,
+  "min_alpha_lr": 1.5e-05,
+  "cross_base_lr_scale": 0.5,
+  "proto_lr": 1.5e-05,
+  "min_proto_lr": 1.5e-06,
+  "proto_grad_clip": 0.5,
+  "proto_div_weight": 0.05,
+  "beta_lr": 5e-06,
+  "min_beta_lr": 5e-07,
+  "weight_decay": 0.0001,
+  "beta_weight_decay": 1e-05,
+  "ema_rate": 0.0,
+  "weight_ema_decay": 0.99,
+  "width": 64,
+  "dual_donor_scale": 0.35,
+  "train_arms": [
+    "hyper_direct_v5b"
+  ],
+  "full_lsr_cache": "/home/lyz/CARAT_experiments/p_lsr_aligned_gpu3_20261113_run1/feature-cache",
+  "cache_manifest_sha256": "1969781d703076ff57bb1bb4bfbb26c759df2e463618e33b6e14b4128a17457b",
+  "rm_probability": 0.5,
+  "double_missing_conditional_probability": 0.3,
+  "conditional_single_drop_TAV": [
+    0.6,
+    0.2,
+    0.2
+  ],
+  "training_samples": 16326,
+  "validation_samples": 1871,
+  "test_samples": 4659,
+  "threshold": 0.25,
+  "selection": "Highest Stage-2 EMA joint validation score (0.50 * mixed_missing_micro + 0.40 * fixed6_micro + 0.10 * fixed6_macro) from epoch 6 onward; never use test for selection.",
+  "gpu_active_duty_fraction": 0.26,
+  "allocator_fraction": 0.1,
+  "no_auto_resume": true,
+  "max_jobs": 3,
+  "neighbor_count": 8,
+  "label_neighbor_count": 32,
+  "retrieval_mix": 0.5,
+  "retrieval_temp": 0.07,
+  "label_retrieval_temp": 0.12,
+  "proto_temp": 0.5,
+  "alpha_all_bce_weight": 0.1,
+  "alpha_miss_bce_weight": 0.15,
+  "mse_missing_weight": 1.0,
+  "alpha_cos_missing_weight": 0.15,
+  "mse_visible_weight": 0.5,
+  "proto_bce_weight": 0.2,
+  "tav_logit_anchor_weight": 0.2,
+  "kd_logit_weight": 0.22,
+  "mixed_validation_seed": 4119,
+  "mixed_test_seed": 5129,
+  "seeds": [
+    1,
+    2,
+    3
+  ],
+  "minimum_epochs": 18,
+  "selection_min_epoch": 6,
+  "patience": 6,
+  "snapshot": "/home/lyz/CARAT_snapshots/hyper_direct_alpha_v3_20261125_2037",
+  "comparison_root": "/home/lyz/CARAT_experiments/alpha_hyper_lsr_gpu2_20261122_run1",
+  "comparison_d_root": "/home/lyz/CARAT_experiments/alpha_ADE_gpu1_20261122_run1",
+  "comparison_hd_v3_root": "/home/lyz/CARAT_experiments/hyper_direct_alpha_v3_gpu1_20261125_run1",
+  "comparison_hd_v3p_root": "/home/lyz/CARAT_experiments/hyper_direct_alpha_v3plus_multi123_20261126_run1",
+  "comparison_hd_v5a_root": "/home/lyz/CARAT_experiments/hyper_direct_alpha_v5a_multi013_20261126_run1",
+  "experiment": "HyperDirectAlpha v5b (Unifying v3+ & v5a across GPUs 1/2/3): Trainable Missing-Adaptive Prototypes + Frequency-Aware Hybrid Bayes Prior & Balanced TAV KD"
+}
