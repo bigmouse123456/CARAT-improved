@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.tar*
+*.log
+.env
+.env.*
+zero-cache
+feature-cache/

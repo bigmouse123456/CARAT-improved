@@ -1,0 +1,97 @@
+{
+  "arm_gpu_map": {
+    "U1_uniform_single": {
+      "card": 3,
+      "uuid": "GPU-7575f2d8-f6cf-3935-2282-67996a1f3ae3"
+    },
+    "U2_uniform_single_double": {
+      "card": 3,
+      "uuid": "GPU-7575f2d8-f6cf-3935-2282-67996a1f3ae3"
+    }
+  },
+  "arm_missing_cfg": {
+    "U1_uniform_single": {
+      "rm_probability": 0.5,
+      "double_missing_conditional_probability": 0.0,
+      "conditional_single_drop_TAV": [
+        0.3333333333333333,
+        0.3333333333333333,
+        0.3333333333333333
+      ]
+    },
+    "U2_uniform_single_double": {
+      "rm_probability": 0.5,
+      "double_missing_conditional_probability": 0.3,
+      "conditional_single_drop_TAV": [
+        0.3333333333333333,
+        0.3333333333333333,
+        0.3333333333333333
+      ]
+    }
+  },
+  "dataset": "CMU-MOSEI aligned",
+  "seed": 1,
+  "seeds": [
+    1
+  ],
+  "epochs": 18,
+  "warmup_epochs": 2,
+  "batch_size": 64,
+  "warmup_alpha_lr": 0.00015,
+  "joint_alpha_lr": 0.00015,
+  "min_alpha_lr": 1.5e-05,
+  "cross_base_lr_scale": 0.5,
+  "warmup_proto_lr": 0.00015,
+  "proto_lr": 0.00015,
+  "min_proto_lr": 1.5e-05,
+  "proto_grad_clip": 1.0,
+  "proto_div_weight": 0.05,
+  "beta_lr": 5e-06,
+  "min_beta_lr": 5e-07,
+  "weight_decay": 0.0001,
+  "beta_weight_decay": 1e-05,
+  "ema_rate": 0.0,
+  "weight_ema_decay": 0.99,
+  "width": 64,
+  "dual_donor_scale": 0.35,
+  "neighbor_count": 16,
+  "retrieval_mix": 0.5,
+  "retrieval_temp": 0.08,
+  "beta_prior_weight": 0.25,
+  "proto_temp": 0.5,
+  "full_lsr_cache": "/home/lyz/CARAT_experiments/p_lsr_aligned_gpu3_20261113_run1/feature-cache",
+  "cache_manifest_sha256": "1969781d703076ff57bb1bb4bfbb26c759df2e463618e33b6e14b4128a17457b",
+  "training_samples": 16326,
+  "validation_samples": 1871,
+  "test_samples": 4659,
+  "threshold": 0.25,
+  "no_auto_resume": true,
+  "alpha_all_bce_weight": 0.1,
+  "alpha_miss_bce_weight": 0.15,
+  "mse_missing_weight": 1.0,
+  "alpha_cos_missing_weight": 0.15,
+  "mse_visible_weight": 0.5,
+  "proto_bce_weight": 0.2,
+  "tav_logit_anchor_weight": 0.2,
+  "kd_logit_weight": 0.22,
+  "mixed_validation_seed": 4119,
+  "mixed_test_seed": 5129,
+  "selection_min_epoch": 6,
+  "comparison_p1asym_root": "/home/lyz/CARAT_experiments/hyper_direct_p1_unified_asym_s1_20261127_run1",
+  "experiment": "Seed-1 Uniform Missing Distribution Study on GPU 3: U1 (Uniform Single Missing 1/3 each) vs U2 (Uniform Single + 30% Double Missing)",
+  "selection_missing_cfg": {
+    "rm_probability": 0.5,
+    "double_missing_conditional_probability": 0.3,
+    "conditional_single_drop_TAV": [
+      0.3333333333333333,
+      0.3333333333333333,
+      0.3333333333333333
+    ],
+    "seed": 4119
+  },
+  "runtime": {
+    "resource_guard": false,
+    "active_fraction": 1.0,
+    "memory_fraction": null
+  }
+}
