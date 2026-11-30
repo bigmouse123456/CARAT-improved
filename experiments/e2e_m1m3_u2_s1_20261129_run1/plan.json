@@ -1,0 +1,60 @@
+{
+  "reference_run": "hyper_p1_u2_paper_ablation_3seed_20261129_run1",
+  "data_path": "data/CMU-MOSEI/aligned/train_valid_test.pt",
+  "c0_sha256": "ff83bef42b62d3ef35f0684a7e18f6d9622446c9f1e13e1bf72a87215411c422",
+  "arms": [
+    "C0_E2E_U2",
+    "E2E_M1M3"
+  ],
+  "seed": 1,
+  "epochs": 18,
+  "batch_size": 64,
+  "rm_probability": 0.5,
+  "double_missing_conditional_probability": 0.3,
+  "conditional_single_drop_TAV": [
+    0.3333333333333333,
+    0.3333333333333333,
+    0.3333333333333333
+  ],
+  "mixed_validation_seed": 4119,
+  "mixed_test_seed": 5129,
+  "selection_min_epoch": 4,
+  "fixed6": [
+    "TA",
+    "TV",
+    "AV",
+    "T",
+    "A",
+    "V"
+  ],
+  "selection_weights": [
+    0.5,
+    0.4,
+    0.1
+  ],
+  "lr": {
+    "front": [
+      1e-05,
+      1e-06
+    ],
+    "back": [
+      3e-05,
+      3e-06
+    ],
+    "adapter": [
+      0.00015,
+      1.5e-05
+    ]
+  },
+  "weight_decay": 0.0001,
+  "warmup_epochs": 2,
+  "weight_ema_decay": 0.99,
+  "kd_logit_weight": 0.22,
+  "kd_cosine_weight": 0.0,
+  "width": 64,
+  "top_k": 16,
+  "temperature": 0.08,
+  "threshold": 0.25,
+  "freeze_unused_poolers": true,
+  "gpu_uuid": "0"
+}

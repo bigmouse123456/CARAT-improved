@@ -1,0 +1,542 @@
+"""Seed-1 Trainer & Evaluator for MI-CL (Missing-Invariant Symmetric InfoNCE replacing M3 Logit KD)."""
+from copy import deepcopy
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from statistics import mean
+
+import numpy as np
+import torch
+from sklearn.metrics import f1_score
+from torch import nn
+from torch.nn import functional as F
+
+import train_alpha_hmg_slot as hmg
+from models.alpha_generator import missing_alpha_bce
+from models.c0_gated_lsr import sample_gated_availability
+from models.hyper_direct_p1_unified_asym import UnifiedCenteredMemoryBank
+from models.hyper_p1_paper_ablation import HyperDirectPaperAblation
+from train_alpha_residual import log, write
+from train_paired_heads import Trial as EvaluationTrial
+
+ROOT = Path(__file__).resolve().parent.parent
+ARM = 'Full_MICL'
+
+
+class Trial(EvaluationTrial):
+    def __init__(self, plan, device):
+        hmg.Trial.__init__(self, plan, device)
+        self._memory_bank = None
+        self._train_targets = None
+
+    def progress(self, phase, **details):
+        details.setdefault('arm', ARM)
+        write(ROOT / f"progress-{ARM}-seed{self.plan['seed']}.json",
+              dict(phase=phase, seed=self.plan['seed'], **details))
+        log(phase, seed=self.plan['seed'], **details)
+
+    def memory_bank(self, train_data=None):
+        if self._memory_bank is None:
+            if train_data is None:
+                train_data = self.cache_split('train')
+            self._memory_bank = UnifiedCenteredMemoryBank(
+                train_data['features'], train_data['labels'], self.backend, self.device,
+                beta_prior_weight=self.plan['beta_prior_weight'],
+            )
+        return self._memory_bank
+
+    @torch.no_grad()
+    def train_clean_targets(self, train_data):
+        if self._train_targets is None:
+            alpha_chunks, beta_logit_chunks = [], []
+            model = self.backend.model
+            for chunk in train_data['features'].split(512):
+                chunk = chunk.to(self.device)
+                own_c, pad_c = self.backend.components(chunk)
+                a_tuple = self.backend.alpha(own_c, pad_c)
+                alpha_chunks.append(torch.stack(a_tuple, dim=1).cpu())
+                t_a, a_a, v_a = a_tuple
+                merged = torch.cat((t_a, v_a, a_a), dim=-1)
+                bt, bv, ba = model.va2t(merged), model.ta2v(merged), model.tv2a(merged)
+                b_logits = torch.stack([
+                    torch.einsum('bld,ld->bl', bt, model.text_clf_weight),
+                    torch.einsum('bld,ld->bl', bv, model.visual_clf_weight),
+                    torch.einsum('bld,ld->bl', ba, model.audio_clf_weight),
+                ], dim=-1).amax(dim=-1)
+                beta_logit_chunks.append(b_logits.cpu())
+            self._train_targets = (
+                torch.cat(alpha_chunks, dim=0),
+                torch.cat(beta_logit_chunks, dim=0),
+            )
+        return self._train_targets
+
+    def adapter(self, variant=ARM, align_from_train=False, train_data=None):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(self.plan['seed'])
+            net = HyperDirectPaperAblation(
+                self.backend,
+                arm='Full',
+                hidden=256,
+                width=self.plan['width'],
+                labels=6,
+                k=self.plan['neighbor_count'],
+                retrieval_mix=self.plan['retrieval_mix'],
+                retrieval_temp=self.plan['retrieval_temp'],
+                proto_temp=self.plan['proto_temp'],
+                dual_donor_scale=self.plan['dual_donor_scale'],
+            ).to(self.device)
+        if align_from_train:
+            if train_data is None:
+                train_data = self.cache_split('train')
+            net.align_cross_base_from_train(self.backend, train_data['features'])
+        return net
+
+    def batch_lsr(self, data, zero, ids, mask):
+        return torch.where(mask[..., None, None], data['features'][ids].to(self.device), zero[ids].to(self.device))
+
+    def load_selected(self, variant=ARM, net=None):
+        folder = self.arm_dir(variant)
+        pick = json.loads((folder / 'selection.json').read_text())
+        if hmg.legacy.digest(folder / 'best.pt') != pick['checkpoint_sha256']:
+            raise ValueError(f'Invalid checkpoint for {variant}')
+        if net is None:
+            net = self.adapter(variant)
+        net.load_state_dict(torch.load(folder / 'best.pt', map_location='cpu', weights_only=True))
+        return net, pick
+
+    @torch.no_grad()
+    def fixed6_validation_eval(self, valid, zero_valid, net):
+        bank = self.memory_bank()
+        net.eval()
+        y_true = valid['labels'].numpy()
+        n_val = len(zero_valid)
+        all_ids = torch.arange(n_val)
+        micros, macros = [], []
+        per_cond = {}
+        for cond in ('TA', 'TV', 'AV', 'T', 'A', 'V'):
+            flag = self.mode_masks[cond].to(self.device)
+            preds = []
+            for ids in all_ids.split(256):
+                self.pacer.begin()
+                m = flag[None].expand(len(ids), -1)
+                lsr = self.batch_lsr(valid, zero_valid, ids, m)
+                preds.append(net(self.backend, lsr, m, bank, exclude_ids=None).cpu())
+                self.pacer.finish()
+            prob = torch.cat(preds, dim=0).numpy() > self.plan['threshold']
+            mi = float(f1_score(y_true, prob, average='micro', zero_division=0))
+            ma = float(f1_score(y_true, prob, average='macro', zero_division=0))
+            micros.append(mi)
+            macros.append(ma)
+            per_cond[cond] = dict(micro_f1=round(mi, 6), macro_f1=round(ma, 6))
+        return dict(
+            fixed6_micro=float(mean(micros)),
+            fixed6_macro=float(mean(macros)),
+            per_condition=per_cond,
+        )
+
+    @staticmethod
+    def compute_selection_score(mixed_missing_mi, f6_eval):
+        return float(0.50 * mixed_missing_mi + 0.40 * f6_eval['fixed6_micro'] + 0.10 * f6_eval['fixed6_macro'])
+
+    @torch.no_grad()
+    def mixed_eval(self, data, zero, variant, split, net):
+        seed = self.plan['mixed_' + split + '_seed']
+        order = torch.randperm(len(zero), generator=torch.Generator().manual_seed(seed))
+        masks = sample_gated_availability(len(zero), self.plan, np.random.default_rng(seed), 'cpu')
+        bank = self.memory_bank()
+        net.eval()
+        predictions, counts = [], []
+        for ids in order.split(self.width):
+            self.pacer.begin()
+            mask = masks[ids].to(self.device)
+            lsr = self.batch_lsr(data, zero, ids, mask)
+            out = net(self.backend, lsr, mask, bank, exclude_ids=None, return_details=True)
+            predictions.append(out['final'].cpu())
+            counts.append(out['counts'].cpu())
+            self.pacer.finish()
+        y = data['labels'][order].numpy()
+        pred = torch.cat(predictions).numpy() > self.plan['threshold']
+        count, mask = torch.cat(counts), masks[order]
+        rows = []
+        sets = {
+            'all': torch.ones(len(order), dtype=torch.bool),
+            'missing': ~mask.all(1),
+            'missing_text': ~mask[:, 0],
+            'AV_only': ~mask[:, 0] & mask[:, 1:].all(1),
+        }
+        for group, take in sets.items():
+            slots = ~mask[take]
+            if group in ('missing_text', 'AV_only'):
+                slots[:, 1:] = False
+            selected = count[take][slots]
+            rows.append(dict(
+                condition='mixed_' + group,
+                samples=int(take.sum()),
+                micro_f1=float(f1_score(y[take], pred[take], average='micro', zero_division=0)),
+                neighbor_hit_rate=float((selected > 0).float().mean()) if selected.numel() else None,
+                mean_selected_neighbors=float(selected.float().mean()) if selected.numel() else None,
+            ))
+        return rows
+
+    @torch.no_grad()
+    def test_rows(self, data, zero, net):
+        net.eval()
+        bank = self.memory_bank()
+        length = len(zero)
+        order = torch.arange(length)
+        rows = []
+
+        def predict(indices, mask):
+            probabilities = []
+            for ids, m in zip(indices.split(self.width), mask.split(self.width)):
+                self.pacer.begin()
+                m = m.to(self.device)
+                lsr = self.batch_lsr(data, zero, ids, m)
+                probabilities.append(net(self.backend, lsr, m, bank, exclude_ids=None).cpu())
+                self.pacer.finish()
+            return torch.cat(probabilities).numpy()
+
+        for condition, flag in self.mode_masks.items():
+            result = predict(order, flag.cpu()[None].expand(length, -1))
+            rows.append(self.row(condition, data['labels'].numpy(), result))
+
+        mix_seed = self.plan['mixed_test_seed']
+        order = torch.randperm(length, generator=torch.Generator().manual_seed(mix_seed))
+        mask = sample_gated_availability(length, self.plan, np.random.default_rng(mix_seed), 'cpu')[order]
+        result = predict(order, mask)
+        labels = data['labels'][order].numpy()
+        groups = {
+            'mixed_all': torch.ones(length, dtype=torch.bool),
+            'mixed_missing': ~mask.all(1),
+            'mixed_single_missing': (~mask).sum(1) == 1,
+            'mixed_double_missing': (~mask).sum(1) == 2,
+            'mixed_missing_text': ~mask[:, 0],
+            'mixed_AV_only': ~mask[:, 0] & mask[:, 1:].all(1),
+            'mixed_A_only': mask[:, 1] & ~mask[:, 0] & ~mask[:, 2],
+        }
+        for name, take in groups.items():
+            if int(take.sum()) > 0:
+                rows.append(self.row(name, labels[take.numpy()], result[take.numpy()]))
+        return rows
+
+    def final_test(self):
+        test = self.cache_split('test')
+        zero = self.load_zero('test', test)
+        self.progress('test_evaluation', arm=ARM)
+        net, pick = self.load_selected(ARM)
+        rows = self.test_rows(test, zero, net=net)
+        hmg.write(self.arm_dir(ARM) / 'test-results.json', dict(variant=ARM, rows=rows, selection=pick))
+        self.frontend.assert_unchanged()
+        self.progress('evaluation_complete', arm=ARM)
+
+    def compute_loss(self, net, teacher_net, bank, out, labels, full_train_lsr, batch_ids,
+                     target_alpha, target_tav_logits, mask):
+        missing = ~mask
+        has_missing = missing.any(dim=1)
+        tav_rows = ~has_missing
+        labels_3 = labels.unsqueeze(1).expand(-1, 3, -1)
+
+        l_beta = F.binary_cross_entropy_with_logits(out['beta_logits'], labels)
+        l_agg = F.binary_cross_entropy_with_logits(out['agg_logits'], labels_3)
+        l_alpha_all = F.binary_cross_entropy_with_logits(out['alpha_max_logits'], labels)
+        l_alpha_miss = missing_alpha_bce(out['alpha_logits'], labels, mask)
+
+        if bool(missing.any()):
+            mse_m = F.mse_loss(out['alpha'][missing], target_alpha[missing])
+            cos_m = 1.0 - F.cosine_similarity(out['alpha'][missing], target_alpha[missing], dim=-1).mean()
+            l_alpha_align = mse_m + self.plan['alpha_cos_missing_weight'] * cos_m
+            l_proto = F.binary_cross_entropy_with_logits(out['proto_diff'][missing], labels_3[missing])
+        else:
+            zero = out['alpha'].sum() * 0.
+            l_alpha_align, l_proto = zero, zero
+
+        l_mse_vis = F.mse_loss(out['alpha'][mask], target_alpha[mask])
+        l_tav_anchor = (F.mse_loss(out['beta_logits'][tav_rows], target_tav_logits[tav_rows])
+                        if bool(tav_rows.any()) else out['beta_logits'].sum() * 0.)
+
+        # NEW M3: Label-Wise Missing-Invariant Symmetric InfoNCE Contrastive Alignment (NO logit KD!)
+        n_miss = int(has_missing.sum())
+        if n_miss >= 2:
+            with torch.no_grad():
+                t_model = teacher_net if teacher_net is not None else net
+                full_sub = full_train_lsr[has_missing]
+                all_avail = torch.ones((n_miss, 3), dtype=torch.bool, device=full_sub.device)
+                ex_sub = batch_ids[has_missing.cpu()] if batch_ids is not None else None
+                t_out = t_model(self.backend, full_sub, all_avail, bank, exclude_ids=ex_sub, return_details=True)
+                t_repr = t_out['beta_repr']               # [M, 6, 768]
+            s_repr = out['beta_repr'][has_missing]        # [M, 6, 768]
+            s_n = F.normalize(s_repr, dim=-1).transpose(0, 1)  # [6, M, 768]
+            t_n = F.normalize(t_repr, dim=-1).transpose(0, 1)  # [6, M, 768]
+            sim = torch.bmm(s_n, t_n.transpose(1, 2)) / self.plan['micl_temp']  # [6, M, M]
+            targets = torch.arange(n_miss, device=sim.device).unsqueeze(0).expand(6, -1).reshape(-1)
+            l_m2f = F.cross_entropy(sim.reshape(6 * n_miss, n_miss), targets)
+            l_f2m = F.cross_entropy(sim.transpose(1, 2).reshape(6 * n_miss, n_miss), targets)
+            l_micl = 0.5 * (l_m2f + l_f2m)
+        else:
+            l_micl = out['beta_logits'].sum() * 0.
+
+        l_proto_div = net.prototype_regularization()
+
+        loss = (
+            l_beta
+            + l_agg
+            + self.plan['alpha_all_bce_weight'] * l_alpha_all
+            + self.plan['alpha_miss_bce_weight'] * l_alpha_miss
+            + self.plan['mse_missing_weight'] * l_alpha_align
+            + self.plan['mse_visible_weight'] * l_mse_vis
+            + self.plan['proto_bce_weight'] * l_proto
+            + self.plan['tav_logit_anchor_weight'] * l_tav_anchor
+            + self.plan['micl_weight'] * l_micl
+            + self.plan['proto_div_weight'] * l_proto_div
+        )
+        return loss, l_beta, l_agg, l_alpha_miss, l_alpha_align, l_micl, l_proto_div
+
+    @staticmethod
+    @torch.no_grad()
+    def update_ema_model(ema_net, net, decay):
+        for p_ema, p in zip(ema_net.parameters(), net.parameters()):
+            p_ema.data.mul_(decay).add_(p.data, alpha=1.0 - decay)
+
+    def verify(self):
+        train = self.cache_split('train')
+        valid = self.cache_split('valid')
+        zero_valid = self.load_zero('valid', valid)
+        bank = self.memory_bank(train)
+        net = self.adapter(align_from_train=True, train_data=train)
+
+        ids = torch.arange(16)
+        mode_names = ('TAV', 'TA', 'TV', 'AV', 'T', 'A', 'V')
+        masks = torch.stack([self.mode_masks[mode_names[i % 7]] for i in range(16)])
+        lsr = self.batch_lsr(valid, zero_valid, ids, masks)
+        full_lsr = valid['features'][ids].to(self.device)
+        with torch.no_grad():
+            t_own, t_pad = self.backend.components(full_lsr)
+            target_alpha = torch.stack(self.backend.alpha(t_own, t_pad), dim=1)
+
+        out = net(self.backend, lsr, masks, bank, exclude_ids=None, return_details=True)
+        assert out['beta_repr'].shape == (16, 6, 768)
+        labels = valid['labels'][ids].to(self.device, dtype=out['final'].dtype)
+        target_tav_logits = out['beta_logits'].detach() + 0.1
+
+        net.set_stage_trainable(True)
+        out_s2 = net(self.backend, lsr, masks, bank, exclude_ids=None, return_details=True)
+        loss_s2, *_, l_micl, _ = self.compute_loss(
+            net, None, bank, out_s2, labels, full_lsr, None, target_alpha, target_tav_logits, masks
+        )
+        assert torch.isfinite(l_micl) and float(l_micl) > 0.0
+        s2_tr = tuple(p for p in net.parameters() if p.requires_grad)
+        grads_s2 = torch.autograd.grad(loss_s2, s2_tr)
+        assert all(torch.isfinite(g).all() and g.abs().sum() > 0 for g in grads_s2)
+
+        self.frontend.assert_unchanged()
+        hmg.write(ROOT / f'preflight-{self.device.type}.json', dict(
+            micl_symmetric_infonce_verified=True,
+            init_micl_loss=round(float(l_micl), 4),
+            all_params_nonzero_finite_gradients=True,
+        ))
+        self.progress('prepared', arm=ARM)
+
+    def _set_lrs(self, opt, epoch):
+        total = self.plan['epochs']
+        warm = self.plan['warmup_epochs']
+        if epoch <= warm:
+            a_lr = self.plan['warmup_alpha_lr']
+            p_lr = self.plan['warmup_proto_lr']
+            b_lr = 0.0
+        else:
+            prog = (epoch - warm - 1) / max(1, total - warm - 1)
+            cos = 0.5 * (1.0 + math.cos(math.pi * prog))
+            a_lr = self.plan['min_alpha_lr'] + (self.plan['joint_alpha_lr'] - self.plan['min_alpha_lr']) * cos
+            p_lr = self.plan['min_proto_lr'] + (self.plan['proto_lr'] - self.plan['min_proto_lr']) * cos
+            b_lr = self.plan['min_beta_lr'] + (self.plan['beta_lr'] - self.plan['min_beta_lr']) * cos
+        for group in opt.param_groups:
+            tag = group['tag']
+            if tag == 'hmg':
+                group['lr'] = a_lr
+            elif tag == 'cb':
+                group['lr'] = a_lr * self.plan['cross_base_lr_scale']
+            elif tag == 'proto':
+                group['lr'] = p_lr
+            elif tag == 'dst':
+                group['lr'] = b_lr
+
+    def train_arm(self):
+        train, valid = self.cache_split('train'), self.cache_split('valid')
+        zero, zero_valid = self.load_zero('train', train), self.load_zero('valid', valid)
+        bank = self.memory_bank(train)
+        alpha_targets, tav_logit_targets = self.train_clean_targets(train)
+        net = self.adapter(align_from_train=True, train_data=train)
+
+        proto_names = ('bank_protos', 'pat_proto_delta')
+        downstream_names = ('beta.', 'clf_weights.', 'agg.')
+        cb_names = ('cross_base.',)
+        cal_no_decay = (
+            'proto_pos_logit', 'proto_neg_logit',
+            'rel_calibrator.pos_beta_logit', 'rel_calibrator.neg_beta_logit',
+            'rel_calibrator.pos_agg_logit', 'rel_calibrator.neg_agg_logit',
+        )
+
+        proto_params, hmg_dec, hmg_nodec, cb_dec, cb_nodec, dst_dec, dst_nodec = [], [], [], [], [], [], []
+        for name, p in net.named_parameters():
+            if name in proto_names:
+                proto_params.append(p)
+                continue
+            no_wd = (p.ndim < 2) or ('norm' in name) or name.endswith('.bias') or (name in cal_no_decay)
+            if name.startswith(downstream_names):
+                (dst_nodec if no_wd else dst_dec).append(p)
+            elif name.startswith(cb_names):
+                (cb_nodec if no_wd else cb_dec).append(p)
+            else:
+                (hmg_nodec if no_wd else hmg_dec).append(p)
+
+        stage1_nonproto = hmg_dec + hmg_nodec + cb_dec + cb_nodec
+        nonproto_all = stage1_nonproto + dst_dec + dst_nodec
+
+        warmup_epochs = self.plan['warmup_epochs']
+        net.set_stage_trainable(False)
+        w_lr = self.plan['warmup_alpha_lr']
+        cb_lr = w_lr * self.plan['cross_base_lr_scale']
+        opt = torch.optim.AdamW([
+            {'params': hmg_dec, 'lr': w_lr, 'weight_decay': self.plan['weight_decay'], 'tag': 'hmg'},
+            {'params': hmg_nodec, 'lr': w_lr, 'weight_decay': 0.0, 'tag': 'hmg'},
+            {'params': cb_dec, 'lr': cb_lr, 'weight_decay': self.plan['weight_decay'], 'tag': 'cb'},
+            {'params': cb_nodec, 'lr': cb_lr, 'weight_decay': 0.0, 'tag': 'cb'},
+            {'params': proto_params, 'lr': self.plan['warmup_proto_lr'], 'weight_decay': 0.0, 'tag': 'proto'},
+            {'params': dst_dec, 'lr': 0.0, 'weight_decay': self.plan['beta_weight_decay'], 'tag': 'dst'},
+            {'params': dst_nodec, 'lr': 0.0, 'weight_decay': 0.0, 'tag': 'dst'},
+        ])
+
+        folder = self.arm_dir(ARM)
+        folder.mkdir(parents=True, exist_ok=False)
+        gen = torch.Generator().manual_seed(self.plan['seed'])
+        ema_net = None
+        best_epoch, best_score = -1, -1.0
+        rows = [dict(epoch=0, arm=ARM, stage='init', proto_diagnostics=net.prototype_diagnostics())]
+        hmg.write(folder / 'history.json', rows)
+
+        for epoch in range(1, self.plan['epochs'] + 1):
+            warmup = epoch <= warmup_epochs
+            if epoch == warmup_epochs + 1 and ema_net is None:
+                ema_net = deepcopy(net).eval().requires_grad_(False)
+            net.set_stage_trainable(not warmup)
+            self._set_lrs(opt, epoch)
+            stage = 'warmup_scratch_proto' if warmup else 'joint_micl_ema'
+
+            net.train()
+            rng = np.random.default_rng(np.random.SeedSequence([1000000 + self.plan['seed'], epoch - 1]))
+            pair = hashlib.sha256()
+            meter = []
+            steps = len(zero) // self.width
+            self.progress('training', arm=ARM, epoch=epoch, stage=stage, step=0, total_steps=steps)
+            for step, ids in enumerate(torch.randperm(len(zero), generator=gen).split(self.width), 1):
+                if len(ids) != self.width:
+                    break
+                self.pacer.begin()
+                mask = sample_gated_availability(len(ids), self.plan, rng, self.device)
+                pair.update(ids.numpy().tobytes())
+                pair.update(mask.cpu().numpy().tobytes())
+                lsr = self.batch_lsr(train, zero, ids, mask)
+                out = net(self.backend, lsr, mask, bank, exclude_ids=ids, return_details=True)
+
+                labels = train['labels'][ids].to(self.device, dtype=out['final'].dtype)
+                full_lsr = train['features'][ids].to(self.device)
+                target_a = alpha_targets[ids].to(self.device)
+                target_tav = tav_logit_targets[ids].to(self.device)
+                loss, l_beta, l_agg, l_alpha_m, l_align_m, l_micl, l_pdiv = self.compute_loss(
+                    net, ema_net, bank, out, labels, full_lsr, ids, target_a, target_tav, mask
+                )
+                if not torch.isfinite(loss):
+                    raise RuntimeError('Nonfinite loss')
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                if warmup:
+                    nn.utils.clip_grad_norm_(stage1_nonproto, 1.0, error_if_nonfinite=True)
+                else:
+                    nn.utils.clip_grad_norm_(nonproto_all, 1.0, error_if_nonfinite=True)
+                nn.utils.clip_grad_norm_(proto_params, self.plan['proto_grad_clip'], error_if_nonfinite=True)
+                opt.step()
+                if ema_net is not None:
+                    self.update_ema_model(ema_net, net, self.plan['weight_ema_decay'])
+
+                meter.append((
+                    float(l_beta.detach()), float(l_agg.detach()), float(l_alpha_m.detach()),
+                    float(l_align_m.detach()), float(l_micl.detach()), float(l_pdiv.detach()),
+                ))
+                if step % 50 == 0:
+                    self.progress('training', arm=ARM, epoch=epoch, stage=stage, step=step, total_steps=steps)
+                self.pacer.finish()
+
+            if epoch == warmup_epochs and ema_net is None:
+                ema_net = deepcopy(net).eval().requires_grad_(False)
+
+            eval_model = ema_net if (not warmup and ema_net is not None) else net
+            validation = self.mixed_eval(valid, zero_valid, ARM, 'validation', eval_model)
+            mm_val = hmg.legacy.missing_score(validation)
+            f6_val = self.fixed6_validation_eval(valid, zero_valid, eval_model)
+            sel_score = self.compute_selection_score(mm_val, f6_val)
+            if epoch >= self.plan['selection_min_epoch'] and sel_score > best_score:
+                best_epoch, best_score = epoch, sel_score
+                hmg.save_state(folder / 'best.pt', eval_model.state_dict())
+            m_avg = np.mean(meter, axis=0)
+            rows.append(dict(
+                epoch=epoch,
+                arm=ARM,
+                stage=stage,
+                beta_bce=float(m_avg[0]),
+                agg_bce=float(m_avg[1]),
+                missing_alpha_bce=float(m_avg[2]),
+                alpha_align_missing=float(m_avg[3]),
+                micl_loss=float(m_avg[4]),
+                proto_div_loss=float(m_avg[5]),
+                proto_diagnostics=eval_model.prototype_diagnostics(),
+                training_order_and_mask_sha256=pair.hexdigest(),
+                validation=validation,
+                validation_mixed_missing=mm_val,
+                validation_fixed6=f6_val,
+                validation_selection_score=sel_score,
+            ))
+            hmg.write(folder / 'history.json', rows)
+            self.progress('epoch_completed', arm=ARM, epoch=epoch, stage=stage, score=sel_score, best_epoch=best_epoch)
+
+        self.frontend.assert_unchanged()
+        hmg.write(folder / 'selection.json', dict(
+            epoch=best_epoch,
+            score=best_score,
+            trained_epochs=self.plan['epochs'],
+            checkpoint_sha256=hmg.legacy.digest(folder / 'best.pt'),
+            validation=rows[best_epoch]['validation'],
+            validation_fixed6=rows[best_epoch]['validation_fixed6'],
+        ))
+        self.progress('selected', arm=ARM, epoch=best_epoch, trained_epochs=self.plan['epochs'], score=best_score)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('operation', choices=('cpu-check', 'prepare', 'train', 'test'))
+    p.add_argument('seed', type=int)
+    args = p.parse_args()
+    plan = json.loads((ROOT / 'plan.json').read_text())
+    assert args.seed == 1
+    plan['seed'] = args.seed
+    torch.set_num_threads(4)
+    if args.operation == 'cpu-check':
+        device = torch.device('cpu')
+    else:
+        assert os.environ['CUDA_VISIBLE_DEVICES'] == plan['physical_gpu_uuid']
+        device = torch.device('cuda:0')
+        torch.cuda.set_device(device)
+        torch.cuda.set_per_process_memory_fraction(plan['allocator_fraction'], device)
+    trial = Trial(plan, device)
+    if args.operation in ('cpu-check', 'prepare'):
+        trial.verify()
+    elif args.operation == 'train':
+        trial.train_arm()
+    else:
+        trial.final_test()
+
+
+if __name__ == '__main__':
+    main()
